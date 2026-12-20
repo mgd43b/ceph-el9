@@ -1,9 +1,14 @@
 # Ceph on a Rocky Linux 9 base, for x86-64 CPUs without x86-64-v3 (no AVX2), such as Ivy Bridge Xeons.
 # Upstream's quay.io/ceph/ceph:v21.* (Umbrella) is built on Rocky Linux 10, whose glibc refuses to run below v3.
-# Same upstream RPMs (download.ceph.com/rpm-<ver>/el9), minus ganesha/iSCSI/scikit, which Rook does not use.
+# Same upstream RPMs (download.ceph.com/rpm-<ver>/el9), minus ganesha/iSCSI/scikit/cephadm, which Rook does not use.
+# python3-bcrypt (EPEL) is listed explicitly: ceph.cryptotools, which the dashboard uses to hash and verify passwords,
+# imports it, but only ceph-mgr-cephadm declares the dependency. Without it, dashboard login fails with HTTP 500.
 ARG FROM_IMAGE=docker.io/rockylinux/rockylinux:9
 FROM ${FROM_IMAGE} AS base
 ARG CEPH_VERSION=21.2.1
+# Image revision for this CEPH_VERSION, read by CI to name the tag: 0 publishes v<ver>, N publishes v<ver>-N.
+# Bump it when the recipe changes for the same Ceph version; reset it to 0 with a new CEPH_VERSION.
+ARG IMAGE_REVISION=1
 ARG FROM_IMAGE
 RUN printf '%s\n' \
       '[ceph]' 'name=Ceph packages for $basearch' \
@@ -21,6 +26,7 @@ RUN printf '%s\n' \
       cephfs-mirror rbd-mirror libradosstriper1 \
       ca-certificates jq kmod lvm2 gdisk hostname less procps-ng sg3_utils e2fsprogs \
       nvme-cli smartmontools systemd-udev \
+      python3-bcrypt \
  && sed -i -e 's/udev_rules = 1/udev_rules = 0/' -e 's/udev_sync = 1/udev_sync = 0/' \
       -e 's/obtain_device_list_from_udev = 1/obtain_device_list_from_udev = 0/' /etc/lvm/lvm.conf \
  && grep -q 'udev_sync = 0' /etc/lvm/lvm.conf \
@@ -45,5 +51,14 @@ RUN dnf install -y binutils && \
     bad=$(find /usr/bin /usr/sbin /usr/libexec /usr/lib64 -type f -not -path '*hwcaps*' \( -perm -u+x -o -name '*.so*' \) -print0 \
       | xargs -0 -P4 -n50 sh -c 'for f; do readelf -n "$f" 2>/dev/null | grep -Eq "x86 ISA needed:.*x86-64-v[34]" && echo "$f"; done' _) ; \
     if [ -n "$bad" ]; then echo "x86-64-v3 binaries found:"; echo "$bad"; exit 1; fi; echo "no x86-64-v3 ELF found"
+# Fails the build if the dashboard cannot hash or verify a password (a crypto module the RPMs do not pull in).
+RUN set -eo pipefail; \
+    h=$(printf '{"password":"probe","salt_password":""}' | python3 -m ceph.cryptotools.cryptotools password_hash \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])'); \
+    printf '{"password":"probe","hashed_password":"%s"}' "$h" | python3 -m ceph.cryptotools.cryptotools verify_password \
+      | grep '"ok": true' >/dev/null; \
+    printf '{"password":"wrong","hashed_password":"%s"}' "$h" | python3 -m ceph.cryptotools.cryptotools verify_password \
+      | grep '"ok": false' >/dev/null; \
+    echo "ceph.cryptotools password hash and verify ok"
 
 FROM base

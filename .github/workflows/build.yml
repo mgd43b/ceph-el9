@@ -1,4 +1,5 @@
-# Build + push ghcr.io/mgd43b/ceph-el9:v<ver> from the Containerfile.
+# Build + push ghcr.io/mgd43b/ceph-el9 from the Containerfile. The tag is v<ver> when the Containerfile's
+# IMAGE_REVISION is 0, and v<ver>-<revision> otherwise.
 #
 # - pull_request: builds the image and the verify stage, never pushes.
 # - push to main: builds, verifies, and pushes only if the tag does not exist yet, so a published
@@ -20,6 +21,10 @@ on:
     inputs:
       version:
         description: Ceph version, e.g. 21.2.1 (blank = the Containerfile's CEPH_VERSION default)
+        required: false
+        default: ''
+      revision:
+        description: Image revision, e.g. 1 (blank = the Containerfile's IMAGE_REVISION default)
         required: false
         default: ''
       overwrite:
@@ -48,13 +53,23 @@ jobs:
         id: v
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
         run: |
           ver="${INPUT_VERSION:-$(sed -n 's/^ARG CEPH_VERSION=//p' Containerfile)}"
           if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::not a Ceph version: '$ver'"; exit 1
           fi
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=$IMAGE:v$ver" >> "$GITHUB_OUTPUT"
+          rev="${INPUT_REVISION:-$(sed -n 's/^ARG IMAGE_REVISION=//p' Containerfile)}"
+          if ! [[ "$rev" =~ ^[0-9]+$ ]]; then
+            echo "::error::not an image revision: '$rev'"; exit 1
+          fi
+          tag="$IMAGE:v$ver"
+          if [ "$rev" != "0" ]; then tag="$tag-$rev"; fi
+          {
+            echo "version=$ver"
+            echo "revision=$rev"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v4
 
@@ -67,7 +82,9 @@ jobs:
           file: Containerfile
           platforms: linux/amd64
           target: verify
-          build-args: CEPH_VERSION=${{ steps.v.outputs.version }}
+          build-args: |
+            CEPH_VERSION=${{ steps.v.outputs.version }}
+            IMAGE_REVISION=${{ steps.v.outputs.revision }}
           push: false
           provenance: false
           sbom: false
@@ -98,7 +115,7 @@ jobs:
             echo "::warning::$TAG exists and will be replaced (overwrite requested)"
             echo "push=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::$TAG already exists; not replacing it. Rerun via workflow_dispatch with overwrite to force."
+            echo "::warning::$TAG already exists; not replacing it. To publish a changed recipe, bump IMAGE_REVISION in the Containerfile (or rerun via workflow_dispatch with overwrite)."
             echo "push=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -110,7 +127,9 @@ jobs:
           context: .
           file: Containerfile
           platforms: linux/amd64
-          build-args: CEPH_VERSION=${{ steps.v.outputs.version }}
+          build-args: |
+            CEPH_VERSION=${{ steps.v.outputs.version }}
+            IMAGE_REVISION=${{ steps.v.outputs.revision }}
           push: ${{ steps.gate.outputs.push == 'true' }}
           tags: ${{ steps.v.outputs.tag }}
           provenance: false
