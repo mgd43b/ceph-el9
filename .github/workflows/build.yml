@@ -1,0 +1,129 @@
+# Build + push ghcr.io/mgd43b/ceph-el9:v<ver> from the Containerfile.
+#
+# - pull_request: builds the image and the verify stage, never pushes.
+# - push to main: builds, verifies, and pushes only if the tag does not exist yet, so a published
+#   tag is never silently replaced.
+# - workflow_dispatch: choose a version; set overwrite to replace an existing tag.
+name: build
+
+on:
+  pull_request:
+    paths:
+      - Containerfile
+      - .github/workflows/build.yml
+  push:
+    branches: [main]
+    paths:
+      - Containerfile
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Ceph version, e.g. 21.2.1 (blank = the Containerfile's CEPH_VERSION default)
+        required: false
+        default: ''
+      overwrite:
+        description: Replace the tag if it already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/mgd43b/ceph-el9
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version and tag
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          ver="${INPUT_VERSION:-$(sed -n 's/^ARG CEPH_VERSION=//p' Containerfile)}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::not a Ceph version: '$ver'"; exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$IMAGE:v$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Fails the build if any shipped ELF carries an x86-64-v3 ISA note. A tripwire for a wrong base
+      # image, not proof: the real check is starting the daemons on a CPU without AVX2.
+      - name: Verify stage
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          target: verify
+          build-args: CEPH_VERSION=${{ steps.v.outputs.version }}
+          push: false
+          provenance: false
+          sbom: false
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether to push
+        id: gate
+        if: github.event_name != 'pull_request'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          # Any failure other than "not found" stops the job, so a registry hiccup can't look like a
+          # missing tag and cause an overwrite.
+          if ! out=$(docker buildx imagetools inspect "$TAG" 2>&1); then
+            if grep -qi 'not found' <<<"$out"; then
+              echo "push=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "::error::could not check whether $TAG exists: $out"; exit 1
+          fi
+          if [ "$OVERWRITE" = "true" ]; then
+            echo "::warning::$TAG exists and will be replaced (overwrite requested)"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG already exists; not replacing it. Rerun via workflow_dispatch with overwrite to force."
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A plain single-platform manifest: no provenance or SBOM attestations.
+      - name: Build (and push)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          build-args: CEPH_VERSION=${{ steps.v.outputs.version }}
+          push: ${{ steps.gate.outputs.push == 'true' }}
+          tags: ${{ steps.v.outputs.tag }}
+          provenance: false
+          sbom: false
+
+      - name: Summary
+        if: steps.gate.outputs.push == 'true'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Pushed \`$TAG\`"
+            echo
+            echo "Digest: \`$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
