@@ -1,14 +1,16 @@
 # Ceph on a Rocky Linux 9 base, for x86-64 CPUs without x86-64-v3 (no AVX2), such as Ivy Bridge Xeons.
 # Upstream's quay.io/ceph/ceph:v21.* (Umbrella) is built on Rocky Linux 10, whose glibc refuses to run below v3.
-# Same upstream RPMs (download.ceph.com/rpm-<ver>/el9), minus ganesha/iSCSI/scikit/cephadm, which Rook does not use.
-# python3-bcrypt (EPEL) is listed explicitly: ceph.cryptotools, which the dashboard uses to hash and verify passwords,
-# imports it, but only ceph-mgr-cephadm declares the dependency. Without it, dashboard login fails with HTTP 500.
+# Same upstream RPMs (download.ceph.com/rpm-<ver>/el9), minus ganesha/iSCSI/scikit, which Rook does not use.
+# ceph-mgr-cephadm is installed even though Rook leaves the module disabled: the 21.x dashboard asks for its settings
+# after every login, and GET /api/mgr/module/cephadm fails with HTTP 500 when the module is missing.
+# python3-bcrypt (EPEL) is listed explicitly too: ceph.cryptotools, which the dashboard uses to hash and verify
+# passwords, imports it, but only ceph-mgr-cephadm declares the dependency. Without it, login fails with HTTP 500.
 ARG FROM_IMAGE=docker.io/rockylinux/rockylinux:9
 FROM ${FROM_IMAGE} AS base
 ARG CEPH_VERSION=21.2.1
 # Image revision for this CEPH_VERSION, read by CI to name the tag: 0 publishes v<ver>, N publishes v<ver>-N.
 # Bump it when the recipe changes for the same Ceph version; reset it to 0 with a new CEPH_VERSION.
-ARG IMAGE_REVISION=1
+ARG IMAGE_REVISION=2
 ARG FROM_IMAGE
 RUN printf '%s\n' \
       '[ceph]' 'name=Ceph packages for $basearch' \
@@ -22,7 +24,7 @@ RUN printf '%s\n' \
  && dnf install -y --setopt=install_weak_deps=False epel-release \
  && dnf install -y --setopt=install_weak_deps=False --enablerepo=crb \
       ceph-common ceph-exporter ceph-mds ceph-mgr ceph-mgr-modules-core ceph-mgr-modules-standard \
-      ceph-mgr-dashboard ceph-mgr-rook ceph-mon ceph-osd ceph-radosgw ceph-volume \
+      ceph-mgr-dashboard ceph-mgr-rook ceph-mgr-cephadm ceph-mon ceph-osd ceph-radosgw ceph-volume \
       cephfs-mirror rbd-mirror libradosstriper1 \
       ca-certificates jq kmod lvm2 gdisk hostname less procps-ng sg3_utils e2fsprogs \
       nvme-cli smartmontools systemd-udev \
@@ -60,5 +62,8 @@ RUN set -eo pipefail; \
     printf '{"password":"wrong","hashed_password":"%s"}' "$h" | python3 -m ceph.cryptotools.cryptotools verify_password \
       | grep '"ok": false' >/dev/null; \
     echo "ceph.cryptotools password hash and verify ok"
+# Fails the build if a mgr module the dashboard queries by name is missing, or cannot import its dependencies.
+RUN for m in cephadm dashboard prometheus rook; do test -f "/usr/share/ceph/mgr/$m/__init__.py" || { echo "mgr module $m missing"; exit 1; }; done && \
+    python3 -c 'import asyncssh, bcrypt, jinja2' && echo "mgr modules present"
 
 FROM base
